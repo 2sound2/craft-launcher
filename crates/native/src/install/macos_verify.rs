@@ -82,7 +82,6 @@ fn query_assessment_status(
 fn ingest_dmg_ticket(
     dmg: &Path,
     team: &str,
-    gatekeeper: &mut Option<AssessmentStatus>,
     run: &mut impl FnMut(&str, &[&str], Duration) -> Result<crate::process::RunOutput, String>,
 ) -> Result<bool, String> {
     let Some(dmg_path) = dmg.to_str() else { return Ok(false) };
@@ -92,16 +91,10 @@ fn ingest_dmg_ticket(
         &["--verify", "--strict", "-R", team_requirement.as_str(), dmg_path][..],
         &["--verify", "--check-notarization", "-R=notarized", dmg_path][..],
     ] {
-        if !run(CODESIGN, args, TIMEOUT).is_ok_and(|out| out.success) {
+        let output = run(CODESIGN, args, TIMEOUT).map_err(|reason| check_failure("disk image notarization", &reason))?;
+        if !output.success {
             return Ok(false);
         }
-    }
-    let status = query_assessment_status(run)?;
-    *gatekeeper = Some(status);
-    if status == AssessmentStatus::Enabled
-        && !run(SPCTL, &["--assess", "--type", "open", "--context", "context:primary-signature", dmg_path], TIMEOUT).is_ok_and(|out| out.success)
-    {
-        return Ok(false);
     }
     Ok(true)
 }
@@ -126,12 +119,11 @@ where
     // `--check-notarization` looks for a ticket; the explicit requirement makes a positive
     // notarized result part of verification too (Apple DTS: codesign -R="notarized").
     let notarized_args = ["--verify", "--check-notarization", "-R=notarized", path];
-    let mut gatekeeper = None;
     let first = run(CODESIGN, &notarized_args, TIMEOUT).map_err(|reason| check_failure("notarization", &reason))?;
     if !first.success {
         let first_err = output_failure("notarization", &first);
         let ingested = match dmg {
-            Some(dmg_path) => ingest_dmg_ticket(dmg_path, team, &mut gatekeeper, &mut run)?,
+            Some(dmg_path) => ingest_dmg_ticket(dmg_path, team, &mut run)?,
             None => false,
         };
         if !ingested {
@@ -142,11 +134,7 @@ where
 
     // This documented, read-only query distinguishes a user's global disable from an assessment
     // override on a particular app. Never infer that preference from the raw assessment result.
-    let status = match gatekeeper {
-        Some(status) => status,
-        None => query_assessment_status(&mut run)?,
-    };
-    if status == AssessmentStatus::Disabled {
+    if query_assessment_status(&mut run)? == AssessmentStatus::Disabled {
         return Ok(());
     }
 
@@ -630,7 +618,7 @@ mod tests {
         let missing = "test-requirement: code failed to satisfy specified code requirement(s)";
 
         // Enabled Gatekeeper: first app notarization check fails (exit 3), DMG passes pinned-team
-        // signature, notarization and open-assessment, then the staged app itself passes both
+        // signature and notarization, then the staged app itself passes both
         // `-R=notarized` and `--ignore-cache --no-cache` policy assessment.
         let mut calls = Vec::new();
         let mut app_notarization_checks = 0;
@@ -656,11 +644,10 @@ mod tests {
         assert_eq!(calls.iter().filter(|(p, a)| p == SPCTL && a.as_slice() == ["--status"]).count(), 1);
         assert!(calls[3].1.iter().any(|a| a.contains("G5QA5U5X2S") && !a.contains("io.tangencylabs.solidcraft")));
         assert_eq!(calls[4].1, ["--verify", "--check-notarization", "-R=notarized", "/private/cache/solidcraft-universal.dmg"]);
-        assert_eq!(calls[6].1, ["--assess", "--type", "open", "--context", "context:primary-signature", "/private/cache/solidcraft-universal.dmg"]);
-        assert_eq!(calls[7].1, ["--verify", "--check-notarization", "-R=notarized", "/private/owned/SolidCraft.app"]);
-        assert!(calls[8].1.iter().any(|a| a == "--no-cache"));
+        assert_eq!(calls[5].1, ["--verify", "--check-notarization", "-R=notarized", "/private/owned/SolidCraft.app"]);
+        assert!(calls[7].1.iter().any(|a| a == "--no-cache"));
 
-        // Disabled Gatekeeper: skips `spctl --assess` on both DMG and app, still requires app `-R=notarized` retry.
+        // Disabled Gatekeeper: skips `spctl --assess` on the app, still requires app `-R=notarized` retry.
         let mut app_checks = 0;
         verify_from_dmg_with(app, bundle, Some(dmg), "G5QA5U5X2S", |program, args, _| {
             if program == CODESIGN && args == ["--verify", "--check-notarization", "-R=notarized", "/private/owned/SolidCraft.app"] {
@@ -680,9 +667,9 @@ mod tests {
         .unwrap();
         assert_eq!(app_checks, 2);
 
-        // Unsigned/wrong-team DMG, unnotarized DMG, rejected DMG open-assessment, or a staged app
+        // Unsigned/wrong-team DMG, unnotarized DMG, or a staged app
         // that still fails `-R=notarized` after DMG ingestion must all fail closed.
-        for rejected_step in [3usize, 4, 6, 7] {
+        for rejected_step in [3usize, 4, 5] {
             let mut step = 0;
             let err = verify_from_dmg_with(app, bundle, Some(dmg), "G5QA5U5X2S", |program, args, _| {
                 let current = step;
